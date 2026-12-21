@@ -52,7 +52,55 @@ Box orders source paths by UTF-8 bytes when computing the source digest. The sam
 
 The same source digest keeps the same image bytes, `stateRoot`, and `builtAt`. `knolo-box status` prints `stateRoot`, `builtAt`, `pinMatches`, `stale`, and `lastAutoRebuild`. `stale: true` means the source fingerprint differs from the pin, or indexed text is unreadable as a secret. A root that was already missing when the image was built does not, by itself, mark the scope stale. A root that contributed files and then disappears does. The pin can still match. `knolo_status` and `knolo_verify` include `builtAt` and `stale` only when the mount records `sourceRoots`. A config without those fields omits them. `knolo_verify` stays `valid: true` when the pin matches and the sources are stale.
 
-`autoRebuild` is off when the field is absent. `KNOLO_BOX_AUTO_REBUILD` is read only when the field is absent: `true` or `1` turns it on, and `false` or `0` leaves it off. While it is off, a source change leaves `stale: true` and does not write a new image or pin. While it is on, the next `knolo-box status`, `knolo_status`, or `knolo_search` that sees a changed source fingerprint rebuilds that scope. A second call inside 2 seconds does not rebuild again. Success writes a new image and a new pin, status reports `stale: false`, and `lastAutoRebuild` records the time and `ok: true`. Failure leaves the previous image and pin, leaves `stale: true`, and records `ok: false` with a short reason. The new image, pin, and MCP config replace those files only after every new file has been written. An unchanged empty scope keeps its fingerprint and is not rebuilt again. `knolo_status` then shows that new pin, or the previous pin when the rebuild failed. Nothing watches the files unless you start `knolo-box watch`. The MCP hook is written when `knolo-box` was started with `--config`, because the hook keeps that config path.
+`autoRebuild` is off when the field is absent. `KNOLO_BOX_AUTO_REBUILD` is read only when the field is absent: `true` or `1` turns it on, and `false` or `0` leaves it off. While it is off, a source change leaves `stale: true` and does not write a new image or pin. While it is on, the next `knolo-box status`, `knolo_status`, or `knolo_search` that sees a changed source fingerprint rebuilds that scope. A second call inside 2 seconds does not rebuild again. Success writes a new image and a new pin, status reports `stale: false`, and `lastAutoRebuild` records the time and `ok: true`. Failures record `ok: false` with a short reason. A refusal before publication keeps the previous image and pin. Check the recovery steps below if rollback or cleanup failed. The new image, pin, and MCP config replace those files only after every new file has been written. An unchanged empty scope keeps its fingerprint and is not rebuilt again. `knolo_status` then shows that new pin, or the previous pin if replacement was refused. Nothing watches the files unless you start `knolo-box watch`. The MCP hook is written when `knolo-box` was started with `--config`, because the hook keeps that config path.
+
+## Export receipts after a rebuild
+
+History is off by default. Enabling it keeps full copies of replaced or
+removed `files` and `skills` images, including deleted text and source paths.
+Box skips images tagged `memory` or `transcripts`. A broad `files` root can
+still include memory notes. Review the contents of both live images, any
+old archives and the configured roots. Use a private local output (owner-only
+on POSIX, restrict Windows ACLs yourself).
+
+Stop writers and MCP before switching. Use a new empty output if unsure.
+Box refuses to retire an image from a build without history. If reusing
+an output, preserve needed revisions privately and build reviewed sources
+with history off first. Then set `"receiptHistoryBytes": 8388608` for an
+8 MiB example and run `knolo-box build --config box.config.json` before
+editing sources. Restore missing pins from a matching backup.
+
+Every successful build checks all retained images, even for a memory-only
+change. Each archived digest counts once. Allow extra space for live files,
+indexes, backups and staging. A full budget blocks replacement and **deleted
+text can still appear in search**. For sensitive removals, stop serving
+first. Check the actual mounts and run `knolo-box verify --strict` with your
+config before restarting. Review archived copies separately.
+
+Box still reads and hashes every archived file. In one process it can reuse
+V5 checks for up to 4,096 matching digests from the last archive scan for
+the same output and policy. This cache holds no paths or source text and
+is never written to disk. A build with history off clears it. A fresh CLI
+process starts empty. When at least 4 MiB of unchecked images of at most
+1 MiB each need parsing, Box can use up to two local worker threads.
+This can use more CPU and memory. A failed check still blocks publication.
+
+Keep using `knolo-mcp.json` for search. For [export](../../docs/guides/receipt-bundle.md),
+run this from the output directory while the audit record still exists.
+Redaction keeps the query and principal. The index does not filter the audit
+log. A missing image can block batch export. Adding `--policy` can export
+unmatched receipts without checking an image. Inspect each bundle privately.
+
+```sh
+knolo receipt export "$RECEIPT_ID" --config receipt-history.json --out ../checked.json --redact
+```
+
+To stop retention, stop Box, watchers and MCP, then remove the setting.
+This leaves old files and a potentially stale index. Save needed bundles
+with their matching images privately. Move or delete `receipt-history/`
+and `receipt-history.json` together according to your retention policy.
+Check backups and interrupted writes too. Rebuild the index after moving
+the output or re-enabling history. Box cannot recover discarded revisions.
 
 ## Watch
 
@@ -64,7 +112,7 @@ node packages/box/bin/knolo-box.mjs watch --config box.config.json
 
 It watches every scope root recursively. After file events stop for `--debounce` milliseconds (default 1000), it compares each scope's source fingerprint with its pin and rebuilds through the same staging and atomic swap as `build`. A burst of writes gives one rebuild. A file event alone does not rebuild: an edit that leaves the fingerprint unchanged writes nothing. Every `--interval` milliseconds (default 30000, `0` turns it off) it checks even without events. That check picks up a root created after the watch started, then watches it. The first check runs at start, so changes made while nothing was watching are built at once. Checks never overlap. Events inside `output` are ignored.
 
-Each attempt prints one JSON line on stdout: `at`, `ok`, `scopes`, and `reason` when it failed. Logs go to stderr. The attempt is also written to `auto-rebuild.json`, so `knolo-box status` shows it as `lastAutoRebuild` when `autoRebuild` is on, and a hook inside the 2 second interval does not rebuild the same change again. A failed rebuild, such as a private-key header in kept text, leaves the previous images and pins in place and the watch keeps running. The next clean edit rebuilds. `SIGINT` or `SIGTERM` stops the watch with exit code 0.
+Each attempt prints one JSON line on stdout: `at`, `ok`, `scopes`, and `reason` when it failed. Logs go to stderr. The attempt is also written to `auto-rebuild.json`, so `knolo-box status` shows it as `lastAutoRebuild` when `autoRebuild` is on, and a hook inside the 2 second interval does not rebuild the same change again. A refusal before publication, such as a private-key header in kept text, leaves the previous images and pins in place and the watch keeps running. The next clean edit rebuilds. `SIGINT` or `SIGTERM` stops the watch with exit code 0.
 
 `knolo-box verify` checks every pinned image against `pins.json` and writes nothing. It never rebuilds, even when `autoRebuild` is on, so a failed check leaves the files as they were. It prints `ok`, `strict`, and each scope's `stateRoot`, `builtAt`, `pinMatches`, and `stale`, plus a `reason` when the check fails. It exits 1 when no image is pinned or when any image does not match its pin. Stale sources still exit 0, because the pinned image is intact. `--strict` also exits 1 when any scope is stale, including a scope that had no image at the last build and now has text. A host schedule or CI step can run it after a copy or a mount:
 
@@ -90,14 +138,17 @@ the locked operation throws and release fails, both exceptions and the original
 cause are retained. Published artifacts remain installed if release later fails.
 A killed process or machine interruption leaves it in place. Locks never expire
 automatically: a paused writer must not lose exclusion because a timer elapsed
-or a PID was reused. For recovery, stop every writer and scheduled rebuild for
-that output, and preserve a copy of the output directory. If publication was
-interrupted, restore the `.prev` files over their corresponding live files;
-they are the backups from the interrupted build. Remove leftover `.next` files
-and the empty `.build.lock` directory only while all writers remain stopped.
-Verify image hashes against `pins.json` and the MCP mount pins before serving
-the recovered files. If they cannot be verified, build into a new empty output
-directory and use its generated MCP config. Restart writers after recovery.
+or a PID was reused. Stop all writers, watchers, scheduled jobs and MCP hosts
+before recovery. Preserve a private copy of the entire output.
+
+Box refuses to overwrite leftover `.next` or `.prev` files. These can contain
+source text. If publication succeeded but cleanup failed, verify the new
+images against both `pins.json` and the MCP mounts before removing redundant
+backups. With history enabled, also check each index digest against its image.
+**Do not restore individual backups over a completed build.** If
+rollback failed or the outcome is uncertain, restore a complete verified set
+or rebuild in an empty output. Only move aside leftover staging files and
+the empty lock after checking that no writer remains. Verify before serving.
 
 The MCP rebuild hook defaults to a 60 second timeout for the whole command,
 including the lock wait and build. If that timeout kills a writer holding the
