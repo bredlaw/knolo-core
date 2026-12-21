@@ -65,9 +65,14 @@ export async function digestScopeSources(input: {
     scopes,
   };
   try {
-    const corpora = await collectCorpora(config);
-    const corpus = corpora.find((item) => item.scope === input.scope);
-    if (!corpus) return { sourceDigest: null, missingRoot: true };
+    // Fingerprint only the requested scope. The publication pass still
+    // walks and scans each scope afresh, even if a fingerprint matched.
+    if (!scopeOrder.includes(input.scope))
+      return { sourceDigest: null, missingRoot: true };
+    const corpus = await collectScope(
+      { ...config, grokHome: await realpathOrSelf(config.grokHome) },
+      input.scope
+    );
     return {
       sourceDigest: corpus.sourceDigest,
       missingRoot: scopeMissingRoot(input.roots, corpus),
@@ -137,15 +142,20 @@ export async function collectCorpora(
     grokHome: await realpathOrSelf(config.grokHome),
   };
   const corpora: ScopeCorpus[] = [];
-  for (const scope of ['skills', 'files', 'memory', 'transcripts'] as const) {
-    const corpus =
-      scope === 'transcripts'
-        ? await collectTranscripts(resolved)
-        : await collectFiles(resolved, scope);
-    assertNoSecrets(corpus.chunks);
-    corpora.push(corpus);
-  }
+  for (const scope of scopeOrder)
+    corpora.push(await collectScope(resolved, scope));
   return corpora;
+}
+
+const scopeOrder = ['skills', 'files', 'memory', 'transcripts'] as const;
+
+async function collectScope(config: BoxConfig, scope: BoxScopeName) {
+  const corpus =
+    scope === 'transcripts'
+      ? await collectTranscripts(config)
+      : await collectFiles(config, scope);
+  assertNoSecrets(corpus.chunks);
+  return corpus;
 }
 
 export function selectNewestSessions<

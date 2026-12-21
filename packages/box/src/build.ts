@@ -1,9 +1,23 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createKnowledgeImageV5, type KnowledgePolicyV1 } from '@knolo/core';
-import { SCOPE_NAMES, type BoxConfig, type BoxScopeName } from './config.js';
+import { forgetHistoryChecks, receiptHistory } from './receipt-history.js';
+import {
+  checkedHistoryBytes,
+  SCOPE_NAMES,
+  type BoxConfig,
+  type BoxScopeName,
+} from './config.js';
 import { withBuildLock } from './build-lock.js';
 import {
   collectCorpora,
@@ -29,15 +43,13 @@ export type BoxPins = {
     path: string;
     reason: 'missing-root' | 'too-large' | 'unreadable-image';
   }>;
+  receiptHistoryEnabled?: true;
   emptyDigests?: Partial<Record<BoxScopeName, string>>;
 };
 
-type StagedArtifact = {
+export type StagedArtifact = {
   live: string;
-  temp: string;
-  data?: Uint8Array | string;
-  mode: number;
-  remove: boolean;
+  data?: Uint8Array | string; // Omit to remove the previous file.
 };
 
 export type BoxAutoRebuild = {
@@ -96,7 +108,9 @@ async function buildBoxUnlocked(
   now: Date
 ): Promise<BoxPins> {
   const corpora = await collectCorpora(config);
-  const previous = await readPins(config.output);
+  const keepHistory = Object.hasOwn(config, 'receiptHistoryBytes');
+  if (!keepHistory) forgetHistoryChecks();
+  const previous = await readPins(config.output, keepHistory);
   await mkdir(config.output, { recursive: true, mode: 0o700 });
   const auditDir = path.join(config.output, 'audit');
   await mkdir(auditDir, { recursive: true, mode: 0o700 });
@@ -152,6 +166,7 @@ async function buildBoxUnlocked(
     version: 1,
     scopes,
     skipped,
+    ...(keepHistory ? { receiptHistoryEnabled: true as const } : {}),
     ...(Object.keys(emptyDigests).length > 0 ? { emptyDigests } : {}),
   };
   artifacts.push(
@@ -161,7 +176,17 @@ async function buildBoxUnlocked(
     ),
     ...mcpArtifacts(config, pins, policyPath, auditDir)
   );
-  await publishArtifacts(artifacts);
+  if (keepHistory) {
+    const history = await receiptHistory(
+      config.output,
+      checkedHistoryBytes(config.receiptHistoryBytes),
+      previous,
+      pins,
+      policy
+    );
+    artifacts.push(...history);
+  }
+  await publishArtifacts(config.output, artifacts);
   return pins;
 }
 
@@ -317,7 +342,7 @@ export type BoxRebuild = BoxAutoRebuild & { scopes: BoxScopeName[] };
  * Returns null and writes nothing when every scope is fresh. Otherwise it
  * records the attempt in `auto-rebuild.json`, so `knolo-box status` reports
  * it as `lastAutoRebuild`, and returns the scopes that had changed. A failed
- * build leaves the previous images and pins in place.
+ * result can also report a cleanup error after publication.
  */
 export async function rebuildChanged(
   config: BoxConfig,
@@ -430,71 +455,100 @@ function mcpArtifacts(
     },
   ].map(({ filePath, shared }) => {
     const value = mcpConfig(config, pins, policyPath, auditDir, shared);
-    if (value.mounts.length === 0) {
-      return {
-        live: filePath,
-        temp: `${filePath}.next`,
-        mode: 0o600,
-        remove: true,
-      };
-    }
+    if (value.mounts.length === 0) return { live: filePath };
     return stagedFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
   });
 }
 
 function stagedFile(live: string, data: Uint8Array | string): StagedArtifact {
-  return { live, temp: `${live}.next`, data, mode: 0o600, remove: false };
+  return { live, data };
 }
 
-async function publishArtifacts(artifacts: StagedArtifact[]): Promise<void> {
-  const written: string[] = [];
-  try {
-    for (const artifact of artifacts) {
-      if (artifact.remove || artifact.data === undefined) continue;
-      await writeFile(artifact.temp, artifact.data, { mode: artifact.mode });
-      written.push(artifact.temp);
-    }
-  } catch (error) {
-    await discardTemps(written);
-    throw error;
+async function publishArtifacts(
+  output: string,
+  artifacts: StagedArtifact[]
+): Promise<void> {
+  // Under the output lock, preserve recovery evidence even for unchanged scopes.
+  const names = new Set([
+    ...artifacts
+      .filter(
+        (a) => path.dirname(path.resolve(a.live)) === path.resolve(output)
+      )
+      .map((a) => path.basename(a.live)),
+    ...SCOPE_NAMES.map((s) => s + '.v5'),
+    'receipt-history.json',
+  ]);
+  for (const entry of await readdir(output, { withFileTypes: true })) {
+    if (names.has(entry.name.toLowerCase()) && !entry.isFile())
+      throw new Error('Expected a Box file: ' + entry.name);
+    const base = entry.name.replace(/\.(prev|next)$/iu, '');
+    if (base !== entry.name && names.has(base.toLowerCase()))
+      throw Object.assign(
+        new Error('Recover Box output before rebuilding: ' + entry.name),
+        { code: entry.isDirectory() ? 'EISDIR' : 'EEXIST' }
+      );
   }
-
-  const backups: Array<{ live: string; backup: string }> = [];
-  const installed: string[] = [];
+  const temps = new Set<string>();
+  const backups: string[] = [];
+  const undo: Array<() => Promise<void>> = [];
+  const failures: unknown[] = [];
+  const failed = (error: unknown) => {
+    failures.push(error);
+  };
   try {
-    for (const artifact of artifacts) {
-      const backup = `${artifact.live}.prev`;
+    for (const { live, data } of artifacts) {
+      if (data === undefined) continue;
+      const temp = live + '.next';
+      const handle = await open(temp, 'wx', 0o600);
+      temps.add(temp);
       try {
-        await rename(artifact.live, backup);
-        backups.push({ live: artifact.live, backup });
+        await handle.writeFile(data);
+      } finally {
+        await handle.close();
+      }
+    }
+    for (const { live, data } of artifacts) {
+      const backup = live + '.prev',
+        temp = live + '.next';
+      let replaced = true;
+      try {
+        await rename(live, backup);
+        backups.push(backup);
+        undo.push(() => rename(backup, live));
       } catch (error) {
         if (!isEnoent(error)) throw error;
+        replaced = false;
       }
-      if (artifact.remove) continue;
-      await rename(artifact.temp, artifact.live);
-      installed.push(artifact.live);
+      if (data === undefined) continue;
+      await rename(temp, live);
+      temps.delete(temp);
+      // Return new files to staging so a failed removal leaves a visible .next.
+      if (!replaced)
+        undo.push(async () => {
+          await rename(live, temp);
+          temps.add(temp);
+        });
     }
   } catch (error) {
-    for (const live of installed.reverse()) {
-      await rm(live, { force: true }).catch(() => undefined);
-    }
-    for (const item of backups.reverse()) {
-      await rename(item.backup, item.live).catch(() => undefined);
-    }
-    await discardTemps(written);
+    for (const restore of undo.reverse()) await restore().catch(failed);
+    const rollbackFailed = failures.length > 0;
+    for (const temp of temps) await rm(temp).catch(failed);
+    if (failures.length)
+      throw new AggregateError(
+        [error, ...failures],
+        rollbackFailed
+          ? 'Box rollback incomplete. Stop writers and restore a verified output.'
+          : 'Box publish failed and cleanup is incomplete. Stop writers and inspect .next files.',
+        { cause: error }
+      );
     throw error;
   }
-  await Promise.all(
-    backups.map((item) =>
-      rm(item.backup, { force: true }).catch(() => undefined)
-    )
-  );
-}
-
-async function discardTemps(temps: readonly string[]): Promise<void> {
-  await Promise.all(
-    temps.map((temp) => rm(temp, { force: true }).catch(() => undefined))
-  );
+  for (const backup of backups) await rm(backup).catch(failed);
+  if (failures.length)
+    throw new AggregateError(
+      failures,
+      'Box published new files but cleanup failed. Stop writers and inspect .prev files before retrying.'
+    );
 }
 
 function isEnoent(error: unknown): boolean {
@@ -506,7 +560,7 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
-async function readPins(output: string): Promise<BoxPins> {
+async function readPins(output: string, keepHistory = false): Promise<BoxPins> {
   try {
     const parsed = JSON.parse(
       (await readFile(path.join(output, 'pins.json'), 'utf8')).replace(
@@ -514,17 +568,32 @@ async function readPins(output: string): Promise<BoxPins> {
         ''
       )
     ) as BoxPins;
-    if (!parsed || parsed.version !== 1 || !parsed.scopes) {
-      return { version: 1, scopes: {}, skipped: [] };
+    if (
+      !parsed ||
+      parsed.version !== 1 ||
+      !parsed.scopes ||
+      typeof parsed.scopes !== 'object' ||
+      Array.isArray(parsed.scopes)
+    ) {
+      throw new Error('Invalid pins.json');
     }
     const emptyDigests = checkedEmptyDigests(parsed.emptyDigests);
     return {
       version: 1,
       scopes: parsed.scopes,
+      ...(parsed.receiptHistoryEnabled === true
+        ? { receiptHistoryEnabled: true as const }
+        : {}),
       skipped: Array.isArray(parsed.skipped) ? parsed.skipped : [],
       ...(Object.keys(emptyDigests).length > 0 ? { emptyDigests } : {}),
     };
-  } catch {
+  } catch (error) {
+    if (keepHistory && !isEnoent(error)) {
+      throw new Error(
+        'Box receipt history: restore valid pins.json before rebuilding.',
+        { cause: error }
+      );
+    }
     return { version: 1, scopes: {}, skipped: [] };
   }
 }
@@ -619,10 +688,7 @@ function autoRebuildPath(output: string): string {
 async function readAutoRebuild(output: string): Promise<BoxAutoRebuild | null> {
   try {
     const parsed = JSON.parse(
-      (await readFile(autoRebuildPath(output), 'utf8')).replace(
-        /^\uFEFF/,
-        ''
-      )
+      (await readFile(autoRebuildPath(output), 'utf8')).replace(/^\uFEFF/, '')
     ) as StoredAutoRebuild;
     if (
       !parsed ||

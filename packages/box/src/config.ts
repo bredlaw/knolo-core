@@ -20,6 +20,7 @@ export type BoxConfig = {
   agentId?: string;
   sessionId?: string;
   autoRebuild?: boolean;
+  receiptHistoryBytes?: number;
   configPath?: string;
 };
 
@@ -186,6 +187,9 @@ export async function loadBoxConfig(
     agentId: identity.agentId,
     ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
     autoRebuild: identity.autoRebuild,
+    ...(Object.hasOwn(record, 'receiptHistoryBytes')
+      ? { receiptHistoryBytes: checkedHistoryBytes(record.receiptHistoryBytes) }
+      : {}),
     configPath: path.resolve(configPath),
     scopes,
   };
@@ -262,6 +266,16 @@ function checkedSessionId(value: unknown, label: string): string {
     throw new BoxError('BOX_CONFIG', `${label} must be 1 to 256 characters.`);
   }
   return trimmed;
+}
+
+export function checkedHistoryBytes(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new BoxError(
+      'BOX_CONFIG',
+      'receiptHistoryBytes must be a positive safe integer.'
+    );
+  }
+  return value;
 }
 
 function checkedAutoRebuild(value: unknown): boolean {
