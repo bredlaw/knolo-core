@@ -1,3 +1,10 @@
+import { createHash } from 'node:crypto';
+import { digestWithSha256, digestObjectCbor } from './cbor.js';
+import {
+  mountImageWithDigest,
+  type KnowledgeImageV5,
+} from './knowledge_image_v5.js';
+
 export { mountPack, hasSemantic } from './pack.node.js';
 export type { MountOptions, PackMeta, Pack } from './pack.node.js';
 export {
@@ -33,3 +40,27 @@ export type {
   KnowledgeSyncHostApplyResultV1,
   KnowledgeSyncHostFastForwardOptionsV1,
 } from './knowledge_sync_host_v5.node.js';
+
+function nativeSha256(prefix: string, bytes: Uint8Array): string {
+  // Feed the exact domain frame and bounded payload in order. Keep a
+  // snapshot for shared and foreign storage before passing bytes to Node.
+  const payload = bytes.buffer instanceof ArrayBuffer ? bytes : bytes.slice();
+  return createHash('sha256')
+    .update(prefix, 'utf8')
+    .update(payload)
+    .digest('hex');
+}
+
+// Use the same V5 parser and canonical encoding as the portable entry.
+export function mountKnowledgeImageV5Node(
+  input: ArrayBufferLike | Uint8Array
+): KnowledgeImageV5 {
+  return mountImageWithDigest(
+    input,
+    (domain, payload) => digestWithSha256(domain, payload, nativeSha256),
+    (value) =>
+      digestObjectCbor(value, (prefix) =>
+        createHash('sha256').update(prefix, 'utf8')
+      )
+  );
+}

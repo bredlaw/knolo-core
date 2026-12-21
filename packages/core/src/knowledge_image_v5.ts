@@ -1,4 +1,6 @@
 import {
+  assertDigest,
+  CBOR_STREAM_THRESHOLD,
   bytesToDigest,
   canonicalCbor,
   compareUtf8,
@@ -6,6 +8,7 @@ import {
   decodeCbor,
   V5_MAX_CBOR_DEPTH,
   digestBytes,
+  digestCanonicalCbor,
   digestDomain,
   type CborValue,
   type Digest,
@@ -434,8 +437,17 @@ export function createKnowledgeImageV5(
 export function mountKnowledgeImageV5(
   input: ArrayBufferLike | Uint8Array
 ): KnowledgeImageV5 {
+  return mountImageWithDigest(input, digestDomain);
+}
+
+// Internal to Core. Neither public entry point accepts a digest callback.
+export function mountImageWithDigest(
+  input: ArrayBufferLike | Uint8Array,
+  payloadDigest: typeof digestDomain,
+  largeObjectDigest?: (value: CborValue) => Digest
+): KnowledgeImageV5 {
   const bytes = asBytes(input);
-  const parsed = parseKnowledgeImage(bytes);
+  const parsed = parseKnowledgeImage(bytes, payloadDigest, largeObjectDigest);
   return { bytes: bytes.slice(), ...parsed };
 }
 
@@ -822,7 +834,9 @@ export async function migrateV4ToV5(
 }
 
 function parseKnowledgeImage(
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  payloadDigest = digestDomain,
+  largeObjectDigest?: (value: CborValue) => Digest
 ): Omit<KnowledgeImageV5, 'bytes'> {
   if (
     bytes.length <
@@ -842,7 +856,8 @@ function parseKnowledgeImage(
       readSuperblock(
         bytes,
         KNOWLEDGE_IMAGE_V5_HEADER_SIZE + i * KNOWLEDGE_IMAGE_V5_SUPERBLOCK_SIZE,
-        slot
+        slot,
+        payloadDigest
       )
     )
     .filter((x): x is NonNullable<typeof x> => x !== undefined);
@@ -856,7 +871,7 @@ function parseKnowledgeImage(
       throw new Error('V5 image exceeds the segment limit.');
     if (bytes.length - offset < KNOWLEDGE_IMAGE_V5_SEGMENT_HEADER_SIZE)
       throw new Error('Invalid V5 segment header bounds.');
-    const segment = readSegmentHeader(bytes, offset);
+    const segment = readSegmentHeader(bytes, offset, payloadDigest);
     if (
       ![OBJECT_SEGMENT, EVENT_SEGMENT, COMMIT_SEGMENT].includes(segment.kind) &&
       segment.kind < OPTIONAL_SEGMENT_MIN
@@ -886,8 +901,8 @@ function parseKnowledgeImage(
     throw new Error('V5 image is missing a required segment.');
   const commitPayload = readLogicalSegmentPayload(bytes, commitSegment);
   const commit = decodeCommit(commitPayload);
-  const commitDigest = digestDomain('commit', commitPayload);
-  const state = digestDomain('state', digestBytes(commitDigest));
+  const commitDigest = payloadDigest('commit', commitPayload);
+  const state = payloadDigest('state', digestBytes(commitDigest));
   candidates.sort((a, b) => Number(b.generation - a.generation));
   const active = candidates.find(
     (candidate) =>
@@ -905,20 +920,27 @@ function parseKnowledgeImage(
   )
     throw new Error('V5 commit segment digest mismatch.');
   const objects = decodeObjects(
-    readLogicalSegmentPayload(bytes, objectSegment)
+    readLogicalSegmentPayload(bytes, objectSegment),
+    payloadDigest,
+    largeObjectDigest
   );
-  const events = decodeEvents(readLogicalSegmentPayload(bytes, eventSegment));
+  const events = decodeEvents(
+    readLogicalSegmentPayload(bytes, eventSegment),
+    payloadDigest
+  );
   if (
-    digestDomain(
+    digestCanonicalCbor(
       'object-root',
-      canonicalCbor(objects.map((object) => object.id))
+      objects.map((object) => object.id),
+      payloadDigest
     ) !== commit.objectRoot
   )
     throw new Error('V5 object root mismatch.');
   if (
-    digestDomain(
+    digestCanonicalCbor(
       'event-root',
-      canonicalCbor(events.map((event) => event.id))
+      events.map((event) => event.id),
+      payloadDigest
     ) !== commit.eventRoot
   )
     throw new Error('V5 event root mismatch.');
@@ -980,7 +1002,8 @@ function encodeSuperblock(
 function readSuperblock(
   bytes: Uint8Array,
   offset: number,
-  slot: 'A' | 'B'
+  slot: 'A' | 'B',
+  payloadDigest = digestDomain
 ):
   | {
       slot: 'A' | 'B';
@@ -1012,7 +1035,7 @@ function readSuperblock(
   const stateRoot = bytesToDigest(raw.slice(64, 96));
   if (
     bytesToDigest(raw.slice(96, 128)) !==
-    digestDomain('superblock', raw.slice(0, 96))
+    payloadDigest('superblock', raw.slice(0, 96))
   )
     return undefined;
   return {
@@ -1027,7 +1050,8 @@ function readSuperblock(
 
 function readSegmentHeader(
   bytes: Uint8Array,
-  offset: number
+  offset: number,
+  payloadDigest: typeof digestDomain
 ): KnowledgeImageSegment {
   const raw = bytes.slice(
     offset,
@@ -1054,7 +1078,7 @@ function readSegmentHeader(
   );
   const digest = bytesToDigest(raw.slice(16, 48));
   if (flags === 0) {
-    if (digest !== digestDomain('segment', payload))
+    if (digest !== payloadDigest('segment', payload))
       throw new Error(`V5 segment digest mismatch: ${kind}.`);
   } else {
     if (
@@ -1067,7 +1091,7 @@ function readSegmentHeader(
     const codecKind =
       kind === OBJECT_SEGMENT ? VQF_OBJECT_CODEC_KIND : VQF_EVENT_CODEC_KIND;
     const logicalPayload = decodeVqfEnvelope(payload, codecKind).logicalPayload;
-    if (digest !== digestDomain('segment', logicalPayload))
+    if (digest !== payloadDigest('segment', logicalPayload))
       throw new Error(`V5 segment logical digest mismatch: ${kind}.`);
   }
   return { kind, schema, flags, offset, length, payloadLength, digest };
@@ -1089,24 +1113,41 @@ function readLogicalSegmentPayload(
   return decodeVqfEnvelope(payload, codecKind).logicalPayload;
 }
 
-function decodeObjects(payload: Uint8Array): KnowledgeObjectV1[] {
+function decodeObjects(
+  payload: Uint8Array,
+  payloadDigest: typeof digestDomain,
+  largeObjectDigest?: (value: CborValue) => Digest
+): KnowledgeObjectV1[] {
   const value = decodeCbor(payload);
   if (!Array.isArray(value)) throw new Error('Invalid V5 object segment.');
+  // Reuse only across synchronous digests in this segment. Larger records
+  // grow into separate storage, and no scratch bytes escape the digest.
+  const scratch = value.length > 1 ? new Uint8Array(1024) : undefined;
   return value.map((entry) => {
     const object = asRecord(entry);
     const id = asString(object.id);
     const kind = asString(object.kind) as KnowledgeObjectV1['kind'];
     const bytes = asBytesValue(object.bytes);
     const meta = asRecord(object.meta);
-    if (digestDomain('object', canonicalCbor({ kind, bytes, meta })) !== id)
-      throw new Error('V5 object identity mismatch.');
+    const body = { kind, bytes, meta };
+    const computed =
+      largeObjectDigest && bytes.length >= CBOR_STREAM_THRESHOLD
+        ? largeObjectDigest(body)
+        : digestCanonicalCbor('object', body, payloadDigest, scratch);
+    if (computed !== id) throw new Error('V5 object identity mismatch.');
     return { id, kind, bytes, meta };
   });
 }
 
-function decodeEvents(payload: Uint8Array): KnowledgeEventV1[] {
+function decodeEvents(
+  payload: Uint8Array,
+  payloadDigest: typeof digestDomain
+): KnowledgeEventV1[] {
   const value = decodeCbor(payload);
   if (!Array.isArray(value)) throw new Error('Invalid V5 event segment.');
+  // Reuse only across synchronous digests in this segment. Larger records
+  // grow into separate storage, and no scratch bytes escape the digest.
+  const scratch = value.length > 1 ? new Uint8Array(1024) : undefined;
   return value.map((entry) => {
     const event = asRecord(entry);
     const id = asDigest(event.id);
@@ -1125,7 +1166,7 @@ function decodeEvents(payload: Uint8Array): KnowledgeEventV1[] {
       normalized.version !== 1 ||
       normalized.actor.length === 0 ||
       normalized.actorCounter < 1 ||
-      digestDomain('event', canonicalCbor({ ...normalized })) !== id
+      digestCanonicalCbor('event', normalized, payloadDigest, scratch) !== id
     )
       throw new Error('V5 event identity mismatch.');
     return { ...normalized, version: 1, id };
@@ -1278,7 +1319,7 @@ function asStringArray(value: CborValue | undefined): string[] {
 }
 function asDigest(value: CborValue | undefined): Digest {
   const digest = asString(value);
-  digestBytes(digest);
+  assertDigest(digest);
   return digest;
 }
 function asDigestArray(value: CborValue | undefined): Digest[] {
