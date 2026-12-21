@@ -200,3 +200,152 @@ test('canonicalCbor rejects bigints outside the 64-bit CBOR range instead of wra
   assert.equal(decodeCanonicalCbor(canonicalCbor((1n << 64n) - 1n)), (1n << 64n) - 1n);
   assert.equal(decodeCanonicalCbor(canonicalCbor(-(1n << 64n))), -(1n << 64n));
 });
+
+test('Node and portable mounts agree on plain, compressed and sliced V5 images', async () => {
+  const runtime = await import('../dist/index.js');
+  const node = await import('../dist/node.js');
+  for (const entry of [runtime, node]) {
+    assert.equal('mountImageWithDigest' in entry, false);
+    assert.equal('digestWithSha256' in entry, false);
+  }
+  assert.equal('mountKnowledgeImageV5Node' in runtime, false);
+  const plain = createKnowledgeImageV5({
+    objects: [
+      {
+        kind: 'chunk',
+        bytes: new TextEncoder().encode('invoice 退款🫧 '.repeat(4096)),
+        meta: { scope: 'skills', path: 'a/图' },
+      },
+    ],
+  });
+  const compressed = runtime.compressKnowledgeImageV5(plain.bytes, {
+    mode: 'fast',
+  });
+  assert.ok(compressed.bytes.length < plain.bytes.length);
+  for (const bytes of [sharedFixture(), plain.bytes, compressed.bytes]) {
+    const storage = Buffer.alloc(bytes.length + 8, 0xab);
+    storage.set(bytes, 3);
+    const slice = storage.subarray(3, 3 + bytes.length);
+    for (const input of [
+      bytes,
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      slice,
+    ]) {
+      assert.deepEqual(
+        node.mountKnowledgeImageV5Node(input),
+        mountKnowledgeImageV5(input)
+      );
+    }
+    assert.deepEqual(slice, Buffer.from(bytes));
+    assert.equal(storage[2], 0xab);
+    assert.equal(storage[3 + bytes.length], 0xab);
+  }
+});
+
+test('both V5 mount paths reject truncated and corrupted segments', async () => {
+  const { mountKnowledgeImageV5Node } = await import('../dist/node.js');
+  const bytes = sharedFixture();
+  const bad = [bytes.slice(0, -1), bytes.slice().fill(0, 16, 16 + 128 * 2)];
+  for (const { offset, length } of mountKnowledgeImageV5(bytes).segments) {
+    const copy = bytes.slice();
+    copy[offset + length - 1] ^= 1;
+    bad.push(copy);
+  }
+  for (const b of bad) {
+    for (const mount of [mountKnowledgeImageV5, mountKnowledgeImageV5Node])
+      assert.throws(() => mount(b), /segment|digest|root|superblock/i);
+  }
+});
+
+test('both V5 mounts reject inconsistent identities and roots inside intact segments', async () => {
+  const { mountKnowledgeImageV5Node } = await import('../dist/node.js');
+  const raw = (digest) => Buffer.from(digest.slice(7), 'hex');
+  const wrong = digestDomain('test', Uint8Array.of(1));
+  const valid = sharedFixture();
+  const shared = Buffer.from(new SharedArrayBuffer(valid.length + 11), 5, valid.length);
+  shared.set(valid);
+  assert.deepEqual(mountKnowledgeImageV5Node(shared), mountKnowledgeImageV5(shared));
+  for (const [field, error] of [
+    ['objectSegmentDigest', /object identity mismatch/],
+    ['eventSegmentDigest', /event identity mismatch/],
+    ['objectRoot', /object root mismatch/],
+    ['eventRoot', /event root mismatch/],
+  ]) {
+    const image = valid.slice();
+    const segments = inspectKnowledgeImageV5(image).segments;
+    const read = (s) => decodeCanonicalCbor(image.slice(s.offset + 48, s.offset + s.length));
+    function replace(s, value) {
+      const payload = canonicalCbor(value);
+      assert.equal(payload.length, s.length - 48);
+      image.set(payload, s.offset + 48);
+      const digest = digestDomain('segment', payload);
+      image.set(raw(digest), s.offset + 16);
+      return digest;
+    }
+    const commitSegment = segments.find((s) => s.kind === 3);
+    const commit = read(commitSegment);
+    if (field.endsWith('SegmentDigest')) {
+      const kind = field === 'objectSegmentDigest' ? 1 : 2;
+      const segment = segments.find((s) => s.kind === kind);
+      const entries = read(segment);
+      entries[0].id = wrong;
+      commit[field] = replace(segment, entries);
+    } else {
+      commit[field] = wrong;
+    }
+    // Keep the outer checks valid so the inner check must catch the error.
+    replace(commitSegment, commit);
+    const id = digestDomain('commit', canonicalCbor(commit));
+    for (const offset of [16, 144]) {
+      const block = image.subarray(offset, offset + 128);
+      block.set(raw(id), 32);
+      block.set(raw(digestDomain('state', raw(id))), 64);
+      block.set(raw(digestDomain('superblock', block.subarray(0, 96))), 96);
+    }
+    for (const mount of [mountKnowledgeImageV5, mountKnowledgeImageV5Node])
+      assert.throws(() => mount(image), error);
+  }
+});
+
+test('Node verifies canonical object bytes at the streaming boundary without exposing adjacent storage', async () => {
+  const runtime = await import('../dist/index.js');
+  const node = await import('../dist/node.js');
+  for (const entry of [runtime, node]) {
+    for (const name of ['assertDigest', 'digestObjectCbor', 'CBOR_STREAM_THRESHOLD'])
+      assert.equal(name in entry, false);
+  }
+  for (const length of [16383, 16384, 16385, 65536, 196608]) {
+    const storage = new Uint8Array(length + 17).fill(0xab);
+    const body = storage.subarray(7, 7 + length);
+    for (let i = 0; i < length; i++) body[i] = i & 255;
+    const image = createKnowledgeImageV5({
+      objects: [{
+        kind: 'chunk',
+        bytes: body,
+        meta: { scope: 'skills', path: '图🫧', extra: [body, 'abc', body] },
+      }],
+    });
+    const padded = Buffer.alloc(image.bytes.length + 11, 0xde);
+    padded.set(image.bytes, 3);
+    const input = padded.subarray(3, 3 + image.bytes.length);
+    assert.deepEqual(node.mountKnowledgeImageV5Node(input), mountKnowledgeImageV5(input));
+    assert.equal(padded[2], 0xde);
+    assert.equal(padded[3 + input.length], 0xde);
+    assert.deepEqual(Uint8Array.from(input), image.bytes);
+  }
+});
+
+test('V5 digest format checks match byte decoding for every hex position', async () => {
+  const { assertDigest, digestBytes, bytesToDigest } = await import('../dist/cbor.js');
+  const valid = 'sha256-' + '0123456789abcdef'.repeat(4);
+  assert.doesNotThrow(() => assertDigest(valid));
+  assert.equal(bytesToDigest(digestBytes(valid)), valid);
+  const bad = [null, 1, {}, valid.slice(1), valid + '0', valid + '\n'];
+  for (let i = 7; i < valid.length; i++) {
+    for (const c of ['G', 'F', ' ', '０']) bad.push(valid.slice(0, i) + c + valid.slice(i + 1));
+  }
+  for (const value of bad) {
+    for (const check of [assertDigest, digestBytes])
+      assert.throws(() => check(value), /Invalid digest/);
+  }
+});
