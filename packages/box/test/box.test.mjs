@@ -3520,3 +3520,492 @@ test('loadBoxConfig bounds size, enforces fatal UTF-8, rejects non-files/NULs, a
     await rm(home, { recursive: true, force: true });
   }
 });
+
+async function publicationFiles(output) {
+  const files = {};
+  for (const entry of await readdir(output, { withFileTypes: true })) {
+    if (entry.isFile())
+      files[entry.name] = await readFile(path.join(output, entry.name));
+  }
+  return files;
+}
+
+for (const fault of ['publish', 'rollback', 'cleanup']) {
+  test(`Box preserves recovery files on ${fault} failure`, async (t) => {
+    const home = await tempHome();
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const { config, output, grok } = await writeComputer(home);
+    await buildBox(config);
+    const before = await publicationFiles(output);
+    await writeFile(path.join(grok, 'notes', 'hours.md'), 'New hours');
+    const backup = path.join(output, 'files.v5.prev');
+    const last = path.join(output, 'knolo-mcp-shared.json.next');
+    const { default: fs } = await import('node:fs/promises');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { rename, rm } = fs;
+    try {
+      fs.rename = async (a, b) => {
+        if (
+          (fault !== 'cleanup' && a === last) ||
+          (fault === 'rollback' && a === backup)
+        )
+          throw new Error('rename failed');
+        return rename(a, b);
+      };
+      fs.rm = async (file, opts) => {
+        if (fault === 'cleanup' && file === backup)
+          throw new Error('remove failed');
+        return rm(file, opts);
+      };
+      syncBuiltinESMExports();
+      if (fault === 'publish')
+        await assert.rejects(buildBox(config), /rename failed/);
+      else
+        await assert.rejects(
+          buildBox(config),
+          (e) => e instanceof AggregateError && e.message.includes(fault)
+        );
+    } finally {
+      Object.assign(fs, { rename, rm });
+      syncBuiltinESMExports();
+    }
+    if (fault === 'publish') {
+      assert.deepEqual(await publicationFiles(output), before);
+      return;
+    }
+    assert.deepEqual(await readFile(backup), before['files.v5']);
+    await assert.rejects(buildBox(config), /Recover/);
+    assert.deepEqual(await readFile(backup), before['files.v5']);
+    if (fault === 'cleanup')
+      assert.ok((await box.verifyBox(config, { strict: true })).ok);
+  });
+}
+
+const jsonFile = async (f) => JSON.parse(await readFile(f, 'utf8'));
+const initial = 'Billing: annual refunds within thirty days.';
+const revised = 'Billing: annual refunds within seven days.';
+
+async function historyFixture(t) {
+  const home = await tempHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const root = path.join(home, 'skills', 'billing');
+  const output = path.join(home, 'out');
+  const file = (name) => path.join(output, name);
+  const edit = (text) => writeFile(path.join(root, 'SKILL.md'), text);
+  await mkdir(root, { recursive: true });
+  await edit(initial);
+  const configure = async (receiptHistoryBytes) => {
+    const cfg = path.join(home, 'box.json');
+    const spec = {
+      output,
+      grokHome: home,
+      autoRebuild: true,
+      receiptHistoryBytes,
+    };
+    await writeFile(cfg, JSON.stringify(spec));
+    return loadBoxConfig(cfg, {}, home);
+  };
+  const config = await configure(1024 * 1024);
+  const live = file('skills.v5'),
+    pins = file('pins.json'),
+    catalog = file('receipt-history.json'),
+    history = file('receipt-history');
+  const snapshot = () => publicationFiles(output);
+  return { config, configure, edit, live, pins, catalog, history, snapshot };
+}
+
+test('receipt history replays both revisions while MCP serves only the new text', async (t) => {
+  const { config, edit, catalog, live } = await historyFixture(t);
+  const { output } = config;
+  await buildBox(config);
+  async function query(expected) {
+    const service = await openService(output);
+    const { receipts, hits } = await service.search(
+      { query: 'annual refunds', imageIds: ['skills'] },
+      { agentId: 'box', sessionId: 'revision-test' }
+    );
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].excerpt.endsWith(expected), true);
+    if (expected === revised)
+      assert.doesNotMatch(hits[0].excerpt, /thirty days/);
+    return receipts[0].receiptId;
+  }
+  const first = await query(initial);
+  await edit(revised);
+  assert.ok((await box.ensureFresh(config)).ok);
+  const second = await query(revised);
+  const replay = await jsonFile(catalog);
+  assert.equal(replay.mounts.length, 2);
+  await assert.rejects(KnoloOpenClawService.create(replay));
+  for (const name of ['knolo-mcp.json', 'knolo-mcp-shared.json']) {
+    const mcp = await jsonFile(path.join(output, name));
+    assert.deepEqual(
+      mcp.mounts.map((m) => m.path),
+      [live]
+    );
+  }
+  const dest = path.join(output, 'checked');
+  const cli = fileURLToPath(
+    new URL('../../cli/bin/knolo.mjs', import.meta.url)
+  );
+  const flags = ['--config', catalog, '--out', dest, '--redact'];
+  const args = ['receipt', 'export', '--all', ...flags];
+  const result = await run([cli, ...args]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(
+    (await jsonFile(path.join(dest, 'manifest.json'))).exportedCount,
+    2
+  );
+  for (const id of [first, second]) {
+    const bundle = await jsonFile(path.join(dest, id + '.receipt.json'));
+    assert.equal(bundle.receipt.imageId, 'skills');
+    assert.equal(bundle.receipt.caller, undefined);
+    const image = replay.mounts.find(
+      (m) => m.sha256 === bundle.pack.byteSha256
+    );
+    assert.equal(image.path === live, id === second);
+    core.verifyKnoloReceiptBundleV1(bundle, await readFile(image.path));
+  }
+});
+
+test('receipt history is opt-in and counts retained and retiring bytes before publishing', async (t) => {
+  const { config, configure, edit, history, live, catalog, snapshot } =
+    await historyFixture(t);
+  for (const n of [0, -1, 1.1, '20', true, null, Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(configure(n), /receiptHistoryBytes/);
+  const disabled = await configure();
+  await buildBox(disabled);
+  await edit('first change');
+  await buildBox(disabled);
+  for (const f of [history, catalog])
+    await assert.rejects(access(f), { code: 'ENOENT' });
+  const a = await readFile(live);
+  await buildBox(config);
+  await edit(revised);
+  const before = await snapshot();
+  const attempt = await box.ensureFresh(await configure(a.length - 1));
+  assert.equal(attempt.ok, false);
+  assert.match(attempt.reason, /receiptHistoryBytes/);
+  const { ['auto-rebuild.json']: record, ...published } = await snapshot();
+  assert.deepEqual(JSON.parse(record), { version: 1, ...attempt });
+  assert.deepEqual(published, before);
+  await buildBox(await configure(a.length));
+  const total = a.length + (await stat(live)).size;
+  await edit(initial);
+  await assert.rejects(
+    buildBox(await configure(total - 1)),
+    /receiptHistoryBytes/
+  );
+  await buildBox(await configure(total));
+  await edit('history off');
+  await buildBox(disabled);
+  assert.equal((await readdir(history)).length, 2);
+});
+
+test('receipt history deduplicates, retires the last live image and allows re-adding it', async (t) => {
+  const { config, edit, live, catalog, history } = await historyFixture(t);
+  const ids = new Set();
+  for (const text of [initial, revised, initial, revised]) {
+    await edit(text);
+    ids.add((await buildBox(config)).scopes.skills.sha256);
+  }
+  assert.equal(ids.size, 2);
+  await edit('');
+  await buildBox(config);
+  await buildBox(config);
+  for (const f of [live, path.join(config.output, 'knolo-mcp.json')])
+    await assert.rejects(access(f), { code: 'ENOENT' });
+  assert.deepEqual(
+    (await readdir(history)).sort(),
+    [...ids].sort().map((h) => h + '.v5')
+  );
+  assert.deepEqual(
+    (await jsonFile(catalog)).mounts.map((m) => m.sha256),
+    [...ids].sort()
+  );
+  await edit(initial);
+  assert.ok(ids.has((await buildBox(config)).scopes.skills.sha256));
+});
+
+test('receipt history excludes private scopes even when copied under their real digest', async (t) => {
+  const home = await tempHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { config, output } = await writeComputer(home);
+  config.receiptHistoryBytes = 1024 * 1024;
+  const { scopes } = await buildBox(config);
+  const dir = path.join(output, 'receipt-history');
+  for (const name of ['memory', 'transcripts']) {
+    const file = path.join(dir, scopes[name].sha256 + '.v5');
+    await writeFile(file, await readFile(path.join(output, name + '.v5')), {
+      mode: 0o600,
+    });
+    await assert.rejects(buildBox(config), /scope/);
+    await rm(file);
+  }
+  for (const s of Object.values(config.scopes)) s.roots = [];
+  await buildBox(config);
+  const expected = [scopes.files, scopes.skills].map((p) => p.sha256 + '.v5');
+  assert.deepEqual((await readdir(dir)).sort(), expected.sort());
+});
+
+test('receipt history rejects redirected or public storage and corrupt images', async (t) => {
+  const { config, edit, history, live } = await historyFixture(t);
+  await buildBox(config);
+  await edit(revised);
+  const old = await readFile(live);
+  await writeFile(live, 'damaged');
+  await assert.rejects(buildBox(config), /digest/);
+  await writeFile(live, old);
+  if (process.platform !== 'win32') {
+    await chmod(history, 0o755);
+    await assert.rejects(buildBox(config), /owner-only/);
+    await chmod(history, 0o700);
+  }
+  const outside = path.join(config.grokHome, 'outside');
+  await mkdir(outside);
+  await rm(history, { recursive: true });
+  await symlink(
+    outside,
+    history,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  await assert.rejects(buildBox(config), /receipt history/i);
+  assert.deepEqual(await readdir(outside), []);
+  assert.deepEqual(await readFile(live), old);
+});
+
+test('receipt history protects unpinned live bytes until matching pins are restored', async (t) => {
+  const { config, edit, pins, history, snapshot } = await historyFixture(t);
+  const prior = (await buildBox(config)).scopes.skills;
+  const before = await snapshot();
+  await edit(revised);
+  for (const value of [
+    null,
+    '{',
+    '{"version":1,"scopes":[]}',
+    '{"version":1,"scopes":{}}',
+    JSON.stringify({
+      version: 1,
+      scopes: { skills: { ...prior, stateRoot: 'wrong' } },
+    }),
+  ]) {
+    if (value === null) await rm(pins);
+    else await writeFile(pins, value);
+    await assert.rejects(buildBox(config), /receipt history/i);
+    if (value === null) await assert.rejects(access(pins), { code: 'ENOENT' });
+    else assert.equal(await readFile(pins, 'utf8'), value);
+    await writeFile(pins, before['pins.json']);
+    assert.deepEqual(await snapshot(), before);
+  }
+  await buildBox(config);
+  assert.deepEqual(
+    await readFile(path.join(history, prior.sha256 + '.v5')),
+    before['skills.v5']
+  );
+});
+
+test('history requires a baseline after a build with retention off', async (t) => {
+  const { configure, config, edit, history, snapshot } =
+    await historyFixture(t);
+  const disabled = await configure();
+  for (const suffix of ['first', 'again']) {
+    await edit('Removed text ' + suffix);
+    await buildBox(disabled);
+    const before = await snapshot();
+    await edit('Reviewed text ' + suffix);
+    await assert.rejects(buildBox(config), /not enabled/);
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(await readdir(history), []);
+    await buildBox(disabled);
+    await buildBox(config);
+    assert.deepEqual(await readdir(history), []);
+  }
+});
+
+test('history checks the combined retiring budget before reading archives', async (t) => {
+  const { config, edit, history, live, snapshot } = await historyFixture(t);
+  const docs = path.join(config.grokHome, 'docs');
+  await mkdir(docs);
+  config.scopes.files.roots = [docs];
+  const file = path.join(docs, 'rules.md');
+  await writeFile(file, 'Old rule');
+  await buildBox(config);
+  await edit(revised);
+  await buildBox(config);
+  const [name] = await readdir(history);
+  const archived = path.join(history, name);
+  const total =
+    (await stat(archived)).size +
+    (await stat(live)).size +
+    (await stat(path.join(config.output, 'files.v5'))).size;
+  await writeFile(file, 'New rule');
+  await edit('Another change');
+  const before = await snapshot();
+  const { default: fs } = await import('node:fs/promises');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const original = fs.readFile;
+  const { default: callbacks } = await import('node:fs');
+  const readCallback = callbacks.readFile;
+  let reads = 0;
+  try {
+    callbacks.readFile = (p, ...args) => {
+      if (p === archived) reads++;
+      return readCallback(p, ...args);
+    };
+    fs.readFile = async (p, ...args) => {
+      if (p === archived) reads++;
+      return original(p, ...args);
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(
+      buildBox({ ...config, receiptHistoryBytes: total - 1 }),
+      /receiptHistoryBytes/
+    );
+    assert.equal(reads, 0);
+    assert.deepEqual(await snapshot(), before);
+    await buildBox({ ...config, receiptHistoryBytes: total });
+    assert.equal(reads, 1);
+    assert.equal((await readdir(history)).length, 3);
+  } finally {
+    fs.readFile = original;
+    callbacks.readFile = readCallback;
+    syncBuiltinESMExports();
+  }
+});
+
+test('warm history still checks the bytes and current policy', async (t) => {
+  const { config, edit, history, snapshot } = await historyFixture(t);
+  const previous = await buildBox(config);
+  await edit(revised);
+  const next = await buildBox(config);
+  await buildBox(config);
+  const before = await snapshot();
+  const archived = path.join(history, previous.scopes.skills.sha256 + '.v5');
+  const bytes = await readFile(archived);
+  const bad = Buffer.from(bytes);
+  bad[bad.length - 1] ^= 1;
+  await writeFile(archived, bad);
+  await assert.rejects(buildBox(config), /digest mismatch/);
+  await writeFile(archived, bytes);
+  const { receiptHistory } = await import('../dist/receipt-history.js');
+  await assert.rejects(
+    receiptHistory(config.output, config.receiptHistoryBytes, next, next, {
+      version: 1,
+      default: 'deny',
+      rules: [],
+    }),
+    /policy mismatch/
+  );
+  assert.deepEqual(await snapshot(), before);
+});
+
+test('archive workers must acknowledge every image and are not needed on warm reuse', async (t) => {
+  const { config, configure, history, snapshot } = await historyFixture(t);
+  await buildBox(config);
+  const before = await snapshot();
+  const big = { ...config, receiptHistoryBytes: 8 * 1024 * 1024 };
+  for (let i = 0; i < 5; i++) {
+    const { bytes } = core.createKnowledgeImageV5({
+      actor: 'knolo-box',
+      policy: box.boxPolicy(),
+      objects: [
+        {
+          kind: 'chunk',
+          bytes: Buffer.alloc(860160, 65 + i),
+          meta: { scope: 'files' },
+        },
+      ],
+    });
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(path.join(history, digest + '.v5'), bytes, {
+      flag: 'wx',
+      mode: 0o600,
+    });
+  }
+  const { default: threads } = await import('node:worker_threads');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { Worker } = threads;
+  const { default: files } = await import('node:fs/promises');
+  const read = files.readFile;
+  const { default: callbacks } = await import('node:fs');
+  const readCallback = callbacks.readFile;
+  const inputs = new Map();
+  let sent = 0;
+  let starts = 0,
+    stopped = 0,
+    interrupt = true;
+  try {
+    // Alternate full allocations with non-zero-offset slices. A sliced
+    // buffer must not expose or detach the adjacent bytes.
+    const viewOf = (file, bytes) => {
+      if (typeof file !== 'string' || path.dirname(file) !== history)
+        return bytes;
+      const offset = inputs.size % 2;
+      const full = Buffer.alloc(bytes.length + 2 * offset, 0xab);
+      bytes.copy(full, offset);
+      const view = full.subarray(offset, offset + bytes.length);
+      inputs.set(createHash('sha256').update(view).digest('hex'), view);
+      return view;
+    };
+    files.readFile = async (file, ...args) =>
+      viewOf(file, await read(file, ...args));
+    callbacks.readFile = (file, ...args) => {
+      const done = args.pop();
+      return readCallback(file, ...args, (error, bytes) => {
+        if (error) done(error);
+        else done(null, viewOf(file, bytes));
+      });
+    };
+    threads.Worker = class extends Worker {
+      constructor(...args) {
+        assert.equal(args[1].resourceLimits?.maxYoungGenerationSizeMb, 2);
+        super(...args);
+        starts++;
+        this.once('exit', () => stopped++);
+      }
+      postMessage(...args) {
+        if (interrupt) {
+          void this.terminate();
+          return;
+        }
+        const [message, transfer] = args;
+        const source = inputs.get(
+          createHash('sha256').update(message).digest('hex')
+        );
+        assert.ok(source);
+        assert.equal(message.byteLength, message.buffer.byteLength);
+        assert.equal(transfer[0], message.buffer);
+        const sliced = source.byteOffset !== 0;
+        assert.equal(message.buffer === source.buffer, !sliced);
+        super.postMessage(...args);
+        if (sliced) assert.equal(new Uint8Array(source.buffer)[0], 0xab);
+        else assert.equal(source.byteLength, 0);
+        sent++;
+      }
+    };
+    syncBuiltinESMExports();
+    if (os.availableParallelism() > 1) {
+      await assert.rejects(buildBox(big), /abort|stopped/i);
+      assert.ok(starts > 0 && starts <= 2);
+      assert.equal(starts, stopped);
+      assert.deepEqual(await snapshot(), before);
+    }
+    interrupt = false;
+    inputs.clear();
+    await buildBox(big);
+    if (os.availableParallelism() > 1) assert.equal(sent, 5);
+    const cold = starts;
+    assert.equal(starts, stopped);
+    await buildBox(big);
+    assert.equal(starts, cold);
+    await buildBox(await configure());
+    await buildBox(big);
+    if (os.availableParallelism() > 1) assert.ok(starts > cold);
+    assert.equal(starts, stopped);
+  } finally {
+    files.readFile = read;
+    callbacks.readFile = readCallback;
+    threads.Worker = Worker;
+    syncBuiltinESMExports();
+  }
+});
